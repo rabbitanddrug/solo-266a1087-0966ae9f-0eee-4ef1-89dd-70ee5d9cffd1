@@ -1,0 +1,13 @@
+.git
+.gitignore
+tests/
+*.md
+.dockerignore
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyc
+tmp/
+output/
+*.wav
+*.bwf

@@ -1,0 +1,27 @@
+services:
+  bwf-merge-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-bwf-merge:latest
+    container_name: gsb-bwf-merge-web
+    restart: unless-stopped
+    ports:
+      # 主端口：网页与 POST /api/merge
+      - "${WEB_PORT:-8000}:8000"
+      # 兼容以 8080 为默认探测端口的校验/访问方式（应用在容器内同时监听）
+      - "${WEB_ALT_PORT:-8080}:8080"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - ALT_PORT=8080
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4); sys.exit(0 if r.status==200 else 1)"
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 6s
