@@ -135,6 +135,180 @@
       </div>
     </section>
 
+    <section class="card volume-card" aria-labelledby="volume-title">
+      <h2 id="volume-title">2. 持久母带工作卷（按时间轴补录单轨）</h2>
+      <p class="hint">
+        单次合成只能当场下载、无法留存母带；工作卷把左、右两份同采样率
+        16 位单声道 BWF 建为<strong>第 1 版</strong>并持久保存在服务端。
+        之后可只选<strong>左轨或右轨</strong>上传同规格补录件，按其
+        <code>TimeReference</code> 覆写该轨、保留另一轨；超出现行时间轴时自动扩轴补零，
+        成片 TimeReference 取最早起点。<strong>先暂存、确认后</strong>才返回递增版号，
+        坏文件或取消均不影响现行版。补录确认期间慢下载与空间整理可并发进行。
+      </p>
+
+      <div class="vol-toolbar">
+        <div class="vol-id-row">
+          <label for="vol-id-input">工作卷 ID</label>
+          <input type="text" id="vol-id-input" class="vol-id-input"
+                 placeholder="建卷后自动填入；也可粘贴已有 ID 后“载入”"
+                 autocomplete="off" spellcheck="false">
+          <button type="button" id="vol-load-btn" class="btn btn-ghost btn-sm">载入</button>
+          <button type="button" id="vol-list-btn" class="btn btn-ghost btn-sm">列出全部</button>
+        </div>
+        <div id="vol-pick" class="vol-pick" hidden></div>
+      </div>
+
+      <form id="vol-create-form" novalidate>
+        <h3 class="vol-sub">建立第 1 版</h3>
+        <div class="track-grid">
+          <div class="track-slot" data-side="vleft">
+            <label class="slot-label" for="vleft-input">
+              <span class="dot dot-left" aria-hidden="true"></span>
+              左声道轨（L）
+              <span class="slot-role">建卷母带左轨</span>
+            </label>
+            <div class="dropzone" id="vleft-drop" tabindex="0" role="button"
+                 aria-label="选择建卷左声道 BWF 文件">
+              <input type="file" id="vleft-input" name="left"
+                     accept=".wav,.bwf,audio/wav,audio/x-wav,audio/vnd.wave" hidden>
+              <div class="dz-empty">
+                <p><strong>点击选择</strong> 或拖入左轨文件</p>
+                <p class="dz-formats">.wav / .bwf · 16-bit 单声道</p>
+              </div>
+              <div class="dz-file" hidden>
+                <p class="dz-name"></p>
+                <p class="dz-meta"></p>
+                <p class="dz-replace">点击或拖拽可更换文件</p>
+              </div>
+            </div>
+          </div>
+          <div class="swap-col"></div>
+          <div class="track-slot" data-side="vright">
+            <label class="slot-label" for="vright-input">
+              <span class="dot dot-right" aria-hidden="true"></span>
+              右声道轨（R）
+              <span class="slot-role">建卷母带右轨</span>
+            </label>
+            <div class="dropzone" id="vright-drop" tabindex="0" role="button"
+                 aria-label="选择建卷右声道 BWF 文件">
+              <input type="file" id="vright-input" name="right"
+                     accept=".wav,.bwf,audio/wav,audio/x-wav,audio/vnd.wave" hidden>
+              <div class="dz-empty">
+                <p><strong>点击选择</strong> 或拖入右轨文件</p>
+                <p class="dz-formats">.wav / .bwf · 16-bit 单声道</p>
+              </div>
+              <div class="dz-file" hidden>
+                <p class="dz-name"></p>
+                <p class="dz-meta"></p>
+                <p class="dz-replace">点击或拖拽可更换文件</p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="submit" id="vol-create-btn" class="btn btn-primary">
+            <span class="btn-label">建卷并生成第 1 版</span>
+            <span class="spinner" hidden aria-hidden="true"></span>
+          </button>
+          <span class="actions-note" id="vol-create-note"></span>
+        </div>
+      </form>
+
+      <div id="vol-work" class="vol-work" hidden>
+        <h3 class="vol-sub">补录单轨 · 下载 · 整理空间</h3>
+
+        <div class="vol-stat-grid">
+          <div class="stat"><span class="stat-k">当前版号</span>
+            <span class="stat-v" id="stat-version">—</span></div>
+          <div class="stat"><span class="stat-k">总帧数</span>
+            <span class="stat-v" id="stat-frames">—</span></div>
+          <div class="stat"><span class="stat-k">成片 TimeReference</span>
+            <span class="stat-v" id="stat-tr">—</span></div>
+          <div class="stat"><span class="stat-k">卷磁盘占用</span>
+            <span class="stat-v" id="stat-disk">—</span></div>
+          <div class="stat"><span class="stat-k">成片大小</span>
+            <span class="stat-v" id="stat-render">—</span></div>
+          <div class="stat"><span class="stat-k">磁盘版本数</span>
+            <span class="stat-v" id="stat-versions">—</span></div>
+        </div>
+
+        <div class="vol-track-lines">
+          <div class="vol-track-line"><span class="dot dot-left"></span>
+            <b>左轨：</b><span id="line-left">—</span></div>
+          <div class="vol-track-line"><span class="dot dot-right"></span>
+            <b>右轨：</b><span id="line-right">—</span></div>
+        </div>
+
+        <form id="vol-punch-form" novalidate>
+          <div class="punch-row">
+            <div class="side-pick" role="radiogroup" aria-label="选择补录轨道">
+              <label><input type="radio" name="punch-side" value="left" checked>
+                覆写左轨（L）</label>
+              <label><input type="radio" name="punch-side" value="right">
+                覆写右轨（R）</label>
+            </div>
+            <div class="dropzone dz-mini" id="punch-drop" tabindex="0" role="button"
+                 aria-label="选择补录 BWF 文件">
+              <input type="file" id="punch-input"
+                     accept=".wav,.bwf,audio/wav,audio/x-wav,audio/vnd.wave" hidden>
+              <div class="dz-empty">
+                <p><strong>点击选择</strong> 或拖入补录件（同采样率 16-bit mono BWF）</p>
+                <p class="dz-formats" id="punch-file-name">未选择文件</p>
+              </div>
+            </div>
+          </div>
+          <div class="actions">
+            <button type="submit" id="punch-stage-btn" class="btn btn-primary">
+              <span class="btn-label">校验并暂存补录件</span>
+              <span class="spinner" hidden aria-hidden="true"></span>
+            </button>
+            <button type="button" id="punch-confirm-btn" class="btn btn-primary btn-ok"
+                    disabled>确认补录（生成新版）</button>
+            <button type="button" id="punch-cancel-btn" class="btn btn-ghost"
+                    disabled>放弃暂存</button>
+            <span class="actions-note" id="punch-note"></span>
+          </div>
+          <div id="punch-preview" class="punch-preview" hidden></div>
+        </form>
+
+        <div class="actions vol-download-row">
+          <button type="button" id="vol-download-btn" class="btn btn-primary">
+            下载当前版双声道 BWF
+          </button>
+          <label class="vol-old" for="vol-old-version">下载指定版本</label>
+          <input type="number" id="vol-old-version" min="1" step="1"
+                 class="vol-old-input" placeholder="版号">
+          <button type="button" id="vol-download-old-btn" class="btn btn-ghost btn-sm">
+            下载该版
+          </button>
+          <button type="button" id="vol-compact-btn" class="btn btn-warn">
+            <span class="btn-label">在线整理空间</span>
+            <span class="spinner" hidden aria-hidden="true"></span>
+          </button>
+          <button type="button" id="vol-refresh-btn" class="btn btn-ghost btn-sm">刷新状态</button>
+        </div>
+        <p class="hint" id="vol-concurrency-note">
+          慢下载期间可继续补录或整理；下载始终返回发起时受理的版本，整理期间确认的补录不会丢失。
+        </p>
+      </div>
+
+      <div id="vol-error-box" class="alert alert-error" hidden role="alert" aria-live="assertive">
+        <div class="alert-icon" aria-hidden="true">!</div>
+        <div class="alert-body">
+          <h3 id="vol-error-title">操作失败，现行版本未改变</h3>
+          <div id="vol-error-detail"></div>
+        </div>
+      </div>
+
+      <div id="vol-success-box" class="alert alert-success" hidden role="status" aria-live="polite">
+        <div class="alert-icon" aria-hidden="true">✓</div>
+        <div class="alert-body">
+          <h3 id="vol-success-title">操作成功</h3>
+          <div id="vol-success-detail" class="success-meta"></div>
+        </div>
+      </div>
+    </section>
+
     <section class="card" aria-labelledby="how-title">
       <h2 id="how-title">对齐与校验规则</h2>
       <ul class="rules">
@@ -149,10 +323,27 @@
 
     <section class="card" aria-labelledby="api-title">
       <h2 id="api-title">命令行 / 接口调用</h2>
-      <p class="hint">页面背后是 <code>POST /api/merge</code>（multipart 字段 <code>left</code>、<code>right</code>），成功时直接返回 <code>audio/wav</code> 文件流；失败返回 JSON 错误。</p>
-      <pre class="code-block">curl -L -o merged-stereo-bwf.wav \
+      <p class="hint">页面背后是 <code>POST /api/merge</code>（multipart 字段 <code>left</code>、<code>right</code>），成功时直接返回 <code>audio/wav</code> 文件流；失败返回 JSON 错误。
+      持久工作卷使用 <code>/api/volumes</code> 系列接口（建卷、暂存/确认补录、下载、整理空间），详见下方工作卷接口说明。</p>
+      <pre class="code-block"># 单次合成（保留原接口）
+curl -L -o merged-stereo-bwf.wav \
   -F "left=@主麦.wav" -F "right=@环境麦.wav" \
-  http://localhost:8000/api/merge</pre>
+  http://localhost:8000/api/merge
+
+# 建立持久工作卷（第 1 版）
+curl -s -F "left=@主麦.wav" -F "right=@环境麦.wav" \
+  http://localhost:8000/api/volumes
+
+# 暂存单轨补录（不改变现行版）-> 返回 punch_token
+curl -s -F "side=left" -F "file=@补录左.wav" \
+  http://localhost:8000/api/volumes/&lt;卷ID&gt;/punches
+# 确认补录 -> 递增版号
+curl -s -X POST http://localhost:8000/api/volumes/&lt;卷ID&gt;/punches/&lt;token&gt;
+# 下载当前版 / 指定版（普通播放器可读的立体声 BWF）
+curl -o master.wav http://localhost:8000/api/volumes/&lt;卷ID&gt;/download
+curl -o master-v1.wav http://localhost:8000/api/volumes/&lt;卷ID&gt;/download/1
+# 在线整理空间
+curl -s -X POST http://localhost:8000/api/volumes/&lt;卷ID&gt;/compact</pre>
       <p class="hint">也可以在服务器上直接使用内置命令行：</p>
       <pre class="code-block">python3 server/bwfmerge.py \
   --left 主麦.wav --right 环境麦.wav --out merged-stereo-bwf.wav</pre>
@@ -164,5 +355,6 @@
   </main>
 
   <script src="/app.js" defer></script>
+  <script src="/volume.js" defer></script>
 </body>
 </html>

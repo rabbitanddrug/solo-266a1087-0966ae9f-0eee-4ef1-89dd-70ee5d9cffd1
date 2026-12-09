@@ -6,12 +6,17 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     HOST=0.0.0.0 \
     PORT=8000 \
-    ALT_PORT=8080
+    ALT_PORT=8080 \
+    BWF_DATA_DIR=/data
 
 WORKDIR /app
 
-# 服务代码（核心解析/合成 + HTTP 服务 + 网页静态资源）
+# 服务代码（核心解析/合成 + 持久工作卷 + HTTP 服务 + 网页静态资源）
 COPY server/ /app/server/
+
+# 持久母带工作卷的存储根目录；compose 在此挂载命名卷，重启/重建不丢版本。
+RUN mkdir -p /data
+VOLUME ["/data"]
 
 # 容器内健康检查由 compose 覆盖，这里先声明元数据
 EXPOSE 8000 8080

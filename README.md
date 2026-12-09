@@ -17,6 +17,65 @@
 - 每次请求使用独立临时目录，失败或完成后即清理；换一组文件可立即再次制作。
 - 后端仅使用 **Python 标准库**，无第三方依赖；前端为原生 HTML/CSS/JS。
 
+## 持久母带工作卷（按时间轴补录单轨）
+
+单次合成为一次性下载；工作卷把母带**持久保存在服务端**，支持现场重录后的
+单轨补录与版本管理。页面第 2 个卡片“持久母带工作卷”提供全部操作。
+
+- **建卷（第 1 版）：** 指定左、右两份同采样率 16 位单声道 BWF（RIFF PCM），
+  服务端把两路 PCM 抽取为不可变、按内容寻址的 blob，并写入第 1 版清单。
+- **单轨补录：** 之后只选左轨或右轨，上传同规格补录件。先“校验并暂存”
+  （坏签名、块越界、截断、末帧残缺、采样率不一致都会在此拒绝，**现行版不变**），
+  再“确认补录”：按补录件 `TimeReference` 覆写该轨、保留另一轨；时间轴超出
+  现行范围时自动扩轴补零，成片 `TimeReference` 取最早起点，确认后返回**递增版号**。
+- **严格校验与上限：** 补录件沿用与单次合成完全相同的校验，错误返回文件名与
+  字节偏移；成片超过 RIFF 32 位上限时报错且不产生新版。
+- **页面信息：** 显示当前版号、总帧数、成片 TimeReference、**卷磁盘字节数**、
+  成片大小与磁盘版本数；可下载普通 WAV 播放器可读的双声道 BWF（当前版或指定
+  历史版），并可**在线整理空间**。
+- **并发安全：** 慢下载期间可并发补录或整理。下载在响应开始前把“受理版本”
+  渲染为私有临时文件并对该版加引用计数 pin，因此下载始终返回**发起时受理的版本**；
+  整理只回收无 pin、无现行清单引用的 blob/历史清单，**整理期间确认的补录不会丢失**。
+- **空间上限：** 无旧下载占用时，整理后卷占用不超过当前成片大小 **+ 1 MiB**
+  （元数据余量）。
+- **内存有界：** 上传流式落盘、PCM 抽取与成片渲染均按固定块处理，内存不随
+  录音时长增长。
+- **崩溃安全：** blob、版本清单、当前指针全部采用“临时文件 + 原子改名 +
+  目录 fsync”。补录或整理中途被强停（SIGKILL/断电）后，挂原卷重启（可重复重启）：
+  已确认版本完整可读，未确认的暂存写入与残缺临时文件一律不生效并被清理。
+- **持久化：** Docker Compose 把命名卷 `gsb-bwf-data` 挂载到容器内 `/data`
+  （`BWF_DATA_DIR`），容器重启/重建后工作卷与所有已确认版本保留。
+
+### 工作卷 HTTP API
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /api/volumes` | multipart `left`、`right` 建卷，返回 `volume_id` 与第 1 版状态 |
+| `GET /api/volumes` | 列出全部工作卷状态 |
+| `GET /api/volumes/{id}` | 查询工作卷状态（版号、帧数、磁盘字节数、pin、暂存补录等） |
+| `POST /api/volumes/{id}/punches` | multipart 字段 `side=left|right` + 一个补录文件；校验并暂存，返回 `punch_token`（不改变现行版） |
+| `POST /api/volumes/{id}/punches/{token}` | 确认暂存补录，生成下一递增版本 |
+| `DELETE /api/volumes/{id}/punches/{token}` | 放弃暂存补录 |
+| `GET /api/volumes/{id}/download` | 下载当前版双声道 BWF |
+| `GET /api/volumes/{id}/download/{version}` | 下载指定历史版（已被整理回收则 404） |
+| `POST /api/volumes/{id}/compact` | 在线整理空间，返回释放/保留字节与保留版本 |
+
+```bash
+# 建卷
+curl -s -F "left=@主麦.wav" -F "right=@环境麦.wav" \
+  http://localhost:8000/api/volumes
+# 暂存左轨补录（返回 punch_token，现行版不变）
+curl -s -F "side=left" -F "file=@补录左.wav" \
+  http://localhost:8000/api/volumes/<卷ID>/punches
+# 确认 -> 递增版号
+curl -s -X POST http://localhost:8000/api/volumes/<卷ID>/punches/<token>
+# 下载当前版 / 历史版
+curl -o master.wav       http://localhost:8000/api/volumes/<卷ID>/download
+curl -o master-v1.wav    http://localhost:8000/api/volumes/<卷ID>/download/1
+# 在线整理空间
+curl -s -X POST http://localhost:8000/api/volumes/<卷ID>/compact
+```
+
 ## 用 Docker Compose 启动（推荐）
 
 ```bash
@@ -142,21 +201,26 @@ out_frames = max(TR_L + N_L, TR_R + N_R) - t0
 ## 目录结构
 
 ```
-Dockerfile            仅基于 python:3.12-slim，无 pip 依赖
-docker-compose.yml    启动服务，发布 8000/8080，带 healthcheck
+Dockerfile            仅基于 python:3.12-slim，无 pip 依赖，声明 /data 卷
+docker-compose.yml    启动服务，发布 8000/8080，命名卷 gsb-bwf-data 挂到 /data
 server/
-  bwfmerge.py         BWF 解析、校验、对齐规划、流式交错合成、CLI
+  bwfmerge.py         BWF 解析、校验、对齐规划、流式交错合成、CLI（单次合成）
+  volume.py           持久工作卷：内容寻址 blob、原子版本清单、补录、整理、
+                      下载会话 pin、崩溃恢复、流式立体声渲染
   multipart.py        流式 multipart 解析（文件部件直接落盘）
-  server.py           HTTP 服务、路由、左右映射、临时目录生命周期
-  web/                index.html / styles.css / app.js（原生前端）
-tests/                夹具生成器 + 核心测试 + HTTP 端到端测试
+  server.py           HTTP 服务、单次合成与工作卷路由、下载反压、临时目录生命周期
+  web/                index.html / styles.css / app.js（单次合成）
+                      + volume.js（工作卷前端），均为原生实现
+tests/                夹具生成器 + 核心/HTTP/工作卷（含并发与 SIGKILL 恢复）测试
 ```
 
 ## 运行测试
 
 ```bash
-python3 tests/test_core.py    # 62 项：对齐/原样保留/四类错误/RIFF 上限/内存/CLI
-python3 tests/test_http.py    # 30 项：真实 HTTP 服务 + multipart 解析
+python3 tests/test_core.py      # 62 项：对齐/原样保留/四类错误/RIFF 上限/内存/CLI
+python3 tests/test_http.py      # 30 项：真实 HTTP 服务 + multipart 解析
+python3 tests/test_volume.py    # 126 项：建卷/补录/校验/整理空间上限/引用计数 pin/
+                                # 崩溃与 SIGKILL 恢复/慢下载并发/HTTP 端到端
 ```
 
 ## 实现说明（内存与健壮性）

@@ -5,5 +5,6 @@ __pycache__/
 *.log
 /tmp/
 /output/
+/data/
 *.wav
 *.bwf

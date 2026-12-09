@@ -15,6 +15,11 @@ services:
       - HOST=0.0.0.0
       - PORT=8000
       - ALT_PORT=8080
+      # 持久母带工作卷存储根（容器内），与下方命名卷挂载对应
+      - BWF_DATA_DIR=/data
+    volumes:
+      # 命名卷：建卷/补录的所有已确认版本在容器重启、重建后依然完整可读
+      - bwf-data:/data
     healthcheck:
       test:
         - CMD
@@ -25,3 +30,7 @@ services:
       timeout: 6s
       retries: 6
       start_period: 6s
+
+volumes:
+  bwf-data:
+    name: gsb-bwf-data

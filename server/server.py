@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -26,26 +27,48 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bwfmerge  # noqa: E402
+import volume as volume_mod  # noqa: E402
 from multipart import MultipartError, Part, parse_multipart  # noqa: E402
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 DOWNLOAD_NAME = "merged-stereo-bwf.wav"
+VOLUME_DOWNLOAD_NAME = "master-v{version}.wav"
+
+# Persistent work-volume storage.  Docker Compose mounts a named volume here;
+# locally it defaults to ./data next to the project root.
+DEFAULT_DATA_DIR = os.environ.get(
+    "BWF_DATA_DIR",
+    str(Path(__file__).resolve().parent.parent / "data"))
+
+# Shared manager: ThreadingHTTPServer may dispatch concurrent requests, and
+# every handler must see the same volumes / pins / locks.
+MANAGER: Optional[volume_mod.VolumeManager] = None
+MANAGER_LOCK = threading.Lock()
 
 STATIC_FILES: Dict[str, Tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/volume.js": ("volume.js", "text/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/favicon.ico": ("", "image/x-icon"),
 }
 
 API_PATHS = ("/api/merge", "/merge", "/api/merge-stereo")
+
+# Persistent work-volume routes.
+VOL_COLLECTION = "/api/volumes"
+VOL_ITEM_RE = re.compile(r"^/api/volumes/([0-9a-f]{32})$")
+VOL_PUNCH_RE = re.compile(r"^/api/volumes/([0-9a-f]{32})/punches(?:/([0-9a-f]{32}))?$")
+VOL_DOWNLOAD_RE = re.compile(
+    r"^/api/volumes/([0-9a-f]{32})/download(?:/(\d+))?$")
+VOL_COMPACT_RE = re.compile(r"^/api/volumes/([0-9a-f]{32})/compact$")
 
 LEFT_KEYS = {
     "left", "l", "leftfile", "left_file", "lefttrack", "left_track",
@@ -217,7 +240,22 @@ class MergeHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/healthz":
             self._send_json(200, {"ok": True, "service": "gsb-bwf-merge",
-                                  "time_reference_alignment": "bext"})
+                                  "time_reference_alignment": "bext",
+                                  "volumes": len(MANAGER.list_volumes())})
+            return
+        match = VOL_ITEM_RE.match(path)
+        if match:
+            self.handle_volume_status(match.group(1))
+            return
+        match = VOL_DOWNLOAD_RE.match(path)
+        if match:
+            version_text = match.group(2)
+            version = int(version_text) if version_text else 0
+            self.handle_volume_download(match.group(1), version)
+            return
+        if path == VOL_COLLECTION:
+            self._send_json(200, {"ok": True,
+                                  "volumes": MANAGER.list_volumes()})
             return
         for route, (rel, ctype) in STATIC_FILES.items():
             if path == route:
@@ -229,11 +267,35 @@ class MergeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
-        if path not in API_PATHS:
-            self._send_json(404, {"ok": False, "error": {
-                "code": "NOT_FOUND", "message": "未知接口 %s" % path}})
+        if path in API_PATHS:
+            self.handle_merge()
             return
-        self.handle_merge()
+        if path == VOL_COLLECTION:
+            self.handle_volume_create()
+            return
+        match = VOL_PUNCH_RE.match(path)
+        if match:
+            volume_id, token = match.group(1), match.group(2)
+            if token:
+                self.handle_punch_confirm(volume_id, token)
+            else:
+                self.handle_punch_stage(volume_id)
+            return
+        match = VOL_COMPACT_RE.match(path)
+        if match:
+            self.handle_compact(match.group(1))
+            return
+        self._send_json(404, {"ok": False, "error": {
+            "code": "NOT_FOUND", "message": "未知接口 %s" % path}})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        match = VOL_PUNCH_RE.match(path)
+        if match and match.group(2):
+            self.handle_punch_cancel(match.group(1), match.group(2))
+            return
+        self._send_json(404, {"ok": False, "error": {
+            "code": "NOT_FOUND", "message": "未知接口 %s" % path}})
 
     # ---- merge API -------------------------------------------------------
 
@@ -298,15 +360,269 @@ class MergeHandler(BaseHTTPRequestHandler):
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
+    # ---- volume API ------------------------------------------------------
 
-def make_server(host: str, port: int) -> ThreadingHTTPServer:
+    def _parse_multipart_body(self, workdir: str) -> List[Part]:
+        ctype = self.headers.get("Content-Type")
+        try:
+            content_length = self.headers.get("Content-Length")
+            cl = int(content_length) if content_length is not None else None
+        except ValueError:
+            cl = None
+        chunked = (self.headers.get("Transfer-Encoding", "").lower()
+                   == "chunked")
+        try:
+            return parse_multipart(
+                self.rfile, ctype, workdir,
+                content_length=cl, chunked=chunked)
+        except MultipartError as exc:
+            raise bwfmerge.BwfError(
+                "BAD_MULTIPART", "上传请求解析失败：%s" % exc) from exc
+
+    def _form_field(self, parts: List[Part], key: str,
+                    default: Optional[str] = None) -> Optional[str]:
+        for part in parts:
+            if part.name == key and part.value is not None:
+                return part.value.decode("utf-8", "replace").strip()
+        return default
+
+    def _one_file(self, parts: List[Part]) -> Part:
+        files = [p for p in parts
+                 if p.filename is not None and p.file_path]
+        if len(files) != 1:
+            raise bwfmerge.BwfError(
+                "NEED_ONE_FILE",
+                "该接口需要恰好一个补录 BWF 文件，当前收到 %d 个。"
+                % len(files))
+        return files[0]
+
+    def _send_bwf_stream(self, volume: "volume_mod.Volume", version: int,
+                         manifest: Dict[str, Any],
+                         download_name: str) -> None:
+        """Serve an accepted stereo BWF version to a possibly slow client.
+
+        The version is pinned and rendered to a private temp file *before*
+        response headers go out, so the accepted version stays protected for
+        the whole socket drain even if punches and compactions run meanwhile.
+        Memory stays bounded: rendering is block-streamed and the file is
+        sent in fixed chunks.
+        """
+        geo = volume_mod.geometry_from_manifest(manifest)
+        token, tmp_path, total = volume.begin_download(version)
+        try:
+            if total != geo.render_bytes:
+                raise bwfmerge.BwfError(
+                    "OUTPUT_SIZE_MISMATCH",
+                    "成片渲染大小异常：实际 %d，预期 %d。"
+                    % (total, geo.render_bytes))
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % download_name)
+            self.send_header("Content-Length", str(total))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Volume-Id", volume.id)
+            self.send_header("X-Version", str(version))
+            self.send_header("X-Output-Frames", str(geo.frames))
+            self.send_header("X-Time-Reference", str(geo.t0))
+            self.send_header("X-Output-Bytes", str(total))
+            self.send_header("X-Sample-Rate", str(geo.rate))
+            self.end_headers()
+            # Send straight through the raw socket with sendall so that a
+            # slow client applies real TCP backpressure here: a buffered
+            # wfile.write would only fill user-space memory and return
+            # immediately, defeating the download-session pin.  The header
+            # bytes already buffered in wfile must be flushed first.
+            self.wfile.flush()
+            sock = self.connection
+            with open(tmp_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    sock.sendall(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # Client disconnected mid-transfer; the session is still
+            # released in finally so the pin/temp file do not leak.
+            pass
+        finally:
+            volume.finish_download(version, token, tmp_path)
+
+    def handle_volume_create(self) -> None:
+        self.close_connection = True
+        workdir = MANAGER.new_incoming_dir()
+        try:
+            parts = self._parse_multipart_body(workdir)
+            left_part, right_part = map_parts_to_tracks(parts)
+            volume, manifest = MANAGER.create_volume(
+                left_part.file_path, left_part.filename or "left.wav",
+                right_part.file_path, right_part.filename or "right.wav")
+            status = volume.status()
+            self._send_json(201, {"ok": True, "volume_id": volume.id,
+                                  "version": manifest["version"],
+                                  "status": status})
+            sys.stderr.write("[volume] created id=%s v1 frames=%s rate=%s\n"
+                             % (volume.id, status["frames"],
+                                status["sample_rate"]))
+        except bwfmerge.BwfError as exc:
+            self._send_error(400, exc, close=True)
+            sys.stderr.write("[volume] create rejected: %s\n" % exc)
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            traceback.print_exc()
+            err = bwfmerge.BwfError(
+                "INTERNAL_ERROR",
+                "服务器内部错误：%s（%s）" % (exc, type(exc).__name__))
+            self._send_error(500, err, close=True)
+        finally:
+            MANAGER.cleanup_incoming(workdir)
+
+    def handle_volume_status(self, volume_id: str) -> None:
+        try:
+            volume = MANAGER.get(volume_id)
+            self._send_json(200, {"ok": True, "status": volume.status()})
+        except bwfmerge.BwfError as exc:
+            self._send_error(404 if exc.code == "VOLUME_NOT_FOUND" else 400,
+                             exc)
+
+    def handle_punch_stage(self, volume_id: str) -> None:
+        self.close_connection = True
+        workdir = MANAGER.new_incoming_dir()
+        try:
+            volume = MANAGER.get(volume_id)
+            parts = self._parse_multipart_body(workdir)
+            side = self._form_field(parts, "side")
+            if side in ("L", "l", "左", "左轨"):
+                side = "left"
+            elif side in ("R", "r", "右", "右轨"):
+                side = "right"
+            part = self._one_file(parts)
+            staged = volume.stage_punch(
+                part.file_path, part.filename or "punch.wav", side or "")
+            self._send_json(202, {
+                "ok": True, "volume_id": volume.id,
+                "punch_token": staged["token"],
+                "side": staged["side"],
+                "base_version": staged["base_version"],
+                "planned_version": staged["planned_version"],
+                "planned_time_reference": staged["planned_time_reference"],
+                "planned_frames": staged["planned_frames"],
+                "planned_render_bytes": staged["planned_render_bytes"],
+                "source": staged["source"],
+                "message": "补录件已通过校验并暂存；确认后才会生成新版本，"
+                           "取消或断线都不影响现行版本。",
+            })
+            sys.stderr.write(
+                "[volume] punch staged id=%s side=%s base=v%s planned=v%s\n"
+                % (volume_id, staged["side"], staged["base_version"],
+                   staged["planned_version"]))
+        except bwfmerge.BwfError as exc:
+            self._send_error(400, exc, close=True)
+            sys.stderr.write("[volume] punch rejected: %s\n" % exc)
+        except Exception as exc:  # pragma: no cover
+            traceback.print_exc()
+            self._send_error(500, bwfmerge.BwfError(
+                "INTERNAL_ERROR",
+                "服务器内部错误：%s（%s）" % (exc, type(exc).__name__)),
+                close=True)
+        finally:
+            MANAGER.cleanup_incoming(workdir)
+
+    def handle_punch_confirm(self, volume_id: str, token: str) -> None:
+        try:
+            volume = MANAGER.get(volume_id)
+            manifest = volume.confirm_punch(token)
+            self._send_json(201, {"ok": True, "volume_id": volume.id,
+                                  "version": manifest["version"],
+                                  "status": volume.status()})
+            sys.stderr.write("[volume] punch confirmed id=%s -> v%s\n"
+                             % (volume_id, manifest["version"]))
+        except bwfmerge.BwfError as exc:
+            self._send_error(400 if exc.code != "PUNCH_NOT_FOUND" else 404,
+                             exc)
+
+    def handle_punch_cancel(self, volume_id: str, token: str) -> None:
+        try:
+            volume = MANAGER.get(volume_id)
+            volume.cancel_punch(token)
+            self._send_json(200, {"ok": True, "cancelled": token,
+                                  "status": volume.status()})
+        except bwfmerge.BwfError as exc:
+            self._send_error(404 if exc.code == "PUNCH_NOT_FOUND" else 400,
+                             exc)
+
+    def handle_compact(self, volume_id: str) -> None:
+        try:
+            volume = MANAGER.get(volume_id)
+            result = volume.compact()
+            status = volume.status()
+            self._send_json(200, {"ok": True, "compact": result,
+                                  "status": status})
+            sys.stderr.write("[volume] compact id=%s freed=%s now=%s\n"
+                             % (volume_id, result["freed_bytes"],
+                                result["after_bytes"]))
+        except bwfmerge.BwfError as exc:
+            self._send_error(400, exc)
+
+    def handle_volume_download(self, volume_id: str, version: int) -> None:
+        try:
+            volume = MANAGER.get(volume_id)
+            if version <= 0:
+                manifest = volume.current_manifest()
+                version = int(manifest["version"])
+            else:
+                manifest = volume.get_manifest(version)
+        except bwfmerge.BwfError as exc:
+            self._send_error(404 if exc.code in
+                             ("VOLUME_NOT_FOUND", "VERSION_NOT_FOUND",
+                              "VERSION_EXPIRED", "VOLUME_EMPTY") else 400,
+                             exc)
+            return
+        try:
+            self._send_bwf_stream(
+                volume, version, manifest,
+                VOLUME_DOWNLOAD_NAME.format(version=version))
+        except bwfmerge.BwfError as exc:
+            # Header not sent yet (pin failed): structured error is possible.
+            self._send_error(400, exc, close=True)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # pragma: no cover
+            traceback.print_exc()
+            try:
+                self._send_error(500, bwfmerge.BwfError(
+                    "INTERNAL_ERROR",
+                    "下载流式输出中断：%s（%s）"
+                    % (exc, type(exc).__name__)), close=True)
+            except Exception:
+                pass
+
+
+def make_server(host: str, port: int,
+                manager: Optional["volume_mod.VolumeManager"] = None
+                ) -> ThreadingHTTPServer:
+    global MANAGER
+    if manager is None:
+        manager = get_manager()
+    MANAGER = manager
     server = ThreadingHTTPServer((host, port), MergeHandler)
     server.daemon_threads = True
     return server
 
 
-def _serve_in_thread(host: str, port: int) -> ThreadingHTTPServer:
-    server = make_server(host, port)
+def get_manager(data_dir: Optional[str] = None) -> "volume_mod.VolumeManager":
+    """Return the process-wide volume manager, creating it on first use."""
+    global MANAGER
+    with MANAGER_LOCK:
+        if MANAGER is None:
+            MANAGER = volume_mod.VolumeManager(data_dir or DEFAULT_DATA_DIR)
+            MANAGER.initialize_storage()
+        return MANAGER
+
+
+def _serve_in_thread(host: str, port: int,
+                     manager: "volume_mod.VolumeManager"
+                     ) -> ThreadingHTTPServer:
+    server = make_server(host, port, manager)
     thread = threading.Thread(target=server.serve_forever,
                               name="bwf-merge-server-%d" % port, daemon=True)
     thread.start()
@@ -322,14 +638,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         default=int(os.environ.get("ALT_PORT", "8080")),
                         help="second listener for port-probe compatibility; "
                              "set 0 to disable")
+    parser.add_argument("--data-dir",
+                        default=os.environ.get("BWF_DATA_DIR", DEFAULT_DATA_DIR),
+                        help="directory for persistent work volumes")
     args = parser.parse_args(argv)
 
-    primary = make_server(args.host, args.port)
+    manager = get_manager(args.data_dir)
+    sys.stderr.write("[server] work-volume storage: %s (%d volumes)\n"
+                     % (manager.root, len(manager.list_volumes())))
+
+    primary = make_server(args.host, args.port, manager)
     servers = [primary]
     alt = None
     if args.alt_port and args.alt_port != args.port:
         try:
-            alt = make_server(args.host, args.alt_port)
+            alt = make_server(args.host, args.alt_port, manager)
             servers.append(alt)
         except OSError as exc:
             sys.stderr.write("[server] alt port %d unavailable: %s\n"
